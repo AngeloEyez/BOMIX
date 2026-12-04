@@ -675,9 +675,13 @@ func TestImportMatrixSelections_Comprehensive(t *testing.T) {
 	compTargetMain := RevisionComponent{RevisionID: revTarget.ID, MaterialID: matMain.ID, Role: "M"}
 	err = database.Create(&compTargetMain).Error
 	assert.NoError(t, err)
+	err = database.Create(&PartLocation{ComponentID: compTargetMain.ID, Location: "R1", Type: "SMD", BomStatus: "I"}).Error
+	assert.NoError(t, err)
 
 	compTargetOtherMain := RevisionComponent{RevisionID: revTarget.ID, MaterialID: 99999, Role: "M"}
 	err = database.Create(&compTargetOtherMain).Error
+	assert.NoError(t, err)
+	err = database.Create(&PartLocation{ComponentID: compTargetOtherMain.ID, Location: "R2", Type: "SMD", BomStatus: "I"}).Error
 	assert.NoError(t, err)
 
 	compTargetOtherSec := RevisionComponent{RevisionID: revTarget.ID, MaterialID: matOther.ID, Role: "S", ParentComponentID: compTargetOtherMain.ID}
@@ -849,6 +853,9 @@ func TestCopyMatrixModelSelections_TableDriven(t *testing.T) {
 		assert.NoError(t, database.Create(&srcCompM1).Error)
 		assert.NoError(t, database.Create(&srcCompM2).Error)
 		assert.NoError(t, database.Create(&srcCompOnly).Error)
+		assert.NoError(t, database.Create(&PartLocation{ComponentID: srcCompM1.ID, Location: "R1", Type: "SMD", BomStatus: "I"}).Error)
+		assert.NoError(t, database.Create(&PartLocation{ComponentID: srcCompM2.ID, Location: "R2", Type: "SMD", BomStatus: "I"}).Error)
+		assert.NoError(t, database.Create(&PartLocation{ComponentID: srcCompOnly.ID, Location: "R3", Type: "SMD", BomStatus: "I"}).Error)
 		srcCompM1Sec := RevisionComponent{RevisionID: revSrc.ID, MaterialID: matM1Sec.ID, Role: "S", ParentComponentID: srcCompM1.ID}
 		srcCompM2Sec := RevisionComponent{RevisionID: revSrc.ID, MaterialID: matM2SecOnlySrc.ID, Role: "S", ParentComponentID: srcCompM2.ID}
 		assert.NoError(t, database.Create(&srcCompM1Sec).Error)
@@ -859,6 +866,8 @@ func TestCopyMatrixModelSelections_TableDriven(t *testing.T) {
 		tgtCompM2 := RevisionComponent{RevisionID: revTgt.ID, MaterialID: matM2.ID, Role: "M"}
 		assert.NoError(t, database.Create(&tgtCompM1).Error)
 		assert.NoError(t, database.Create(&tgtCompM2).Error)
+		assert.NoError(t, database.Create(&PartLocation{ComponentID: tgtCompM1.ID, Location: "R1", Type: "SMD", BomStatus: "I"}).Error)
+		assert.NoError(t, database.Create(&PartLocation{ComponentID: tgtCompM2.ID, Location: "R2", Type: "SMD", BomStatus: "I"}).Error)
 		tgtCompM1Sec := RevisionComponent{RevisionID: revTgt.ID, MaterialID: matM1Sec.ID, Role: "S", ParentComponentID: tgtCompM1.ID}
 		assert.NoError(t, database.Create(&tgtCompM1Sec).Error)
 
@@ -1143,5 +1152,174 @@ func TestCopyMatrixModelSelections_TableDriven(t *testing.T) {
 		assert.Equal(t, 20, tgtA.Qty)
 		assert.Len(t, selsA, 2)
 	})
+}
+
+// TestImportMatrixSelections_And_Copy_SkipNonInstalledMain 驗證：
+// 1. 目標版本中的純 NI（bom_status='X'）主料與 0 點位主料在 ImportMatrixSelections 與 CopyMatrixModelSelections 時皆應略過並計入 IgnoredMainParts。
+// 2. 同時具有上件 ('I') 與不上件 ('X') 點位的混和主料仍屬有效上件主料，其勾選應被正常保留複製。
+func TestImportMatrixSelections_And_Copy_SkipNonInstalledMain(t *testing.T) {
+	database := setupTestDB(t)
+	_, err := CreateSeries(database, "Series NI Skip", "Test")
+	assert.NoError(t, err)
+	proj, err := GetOrCreateProject(database, 1, "PROJ-NI-SKIP", "NI Skip")
+	assert.NoError(t, err)
+	revSrc, err := CreateRevision(database, proj.ID, "PV", "0.1", "Src")
+	assert.NoError(t, err)
+	revTgt, err := CreateRevision(database, proj.ID, "PV", "0.2", "Tgt")
+	assert.NoError(t, err)
+
+	mats := []Material{
+		{Supplier: "INTEL", SupplierPN: "MAT-PURE-NI"},
+		{Supplier: "INTEL", SupplierPN: "MAT-ZERO-LOC"},
+		{Supplier: "INTEL", SupplierPN: "MAT-MIXED"},
+	}
+	_, _, err = UpsertMaterials(database, mats, nil)
+	assert.NoError(t, err)
+	matPureNI, _ := GetMaterialBySupplierPN(database, "INTEL", "MAT-PURE-NI")
+	matZeroLoc, _ := GetMaterialBySupplierPN(database, "INTEL", "MAT-ZERO-LOC")
+	matMixed, _ := GetMaterialBySupplierPN(database, "INTEL", "MAT-MIXED")
+
+	// 來源版本：三者皆為正常上件主料並有勾選
+	srcC1 := RevisionComponent{RevisionID: revSrc.ID, MaterialID: matPureNI.ID, Role: "M"}
+	srcC2 := RevisionComponent{RevisionID: revSrc.ID, MaterialID: matZeroLoc.ID, Role: "M"}
+	srcC3 := RevisionComponent{RevisionID: revSrc.ID, MaterialID: matMixed.ID, Role: "M"}
+	assert.NoError(t, database.Create(&srcC1).Error)
+	assert.NoError(t, database.Create(&srcC2).Error)
+	assert.NoError(t, database.Create(&srcC3).Error)
+	assert.NoError(t, database.Create(&PartLocation{ComponentID: srcC1.ID, Location: "U1", Type: "SMD", BomStatus: "I"}).Error)
+	assert.NoError(t, database.Create(&PartLocation{ComponentID: srcC2.ID, Location: "U2", Type: "SMD", BomStatus: "I"}).Error)
+	assert.NoError(t, database.Create(&PartLocation{ComponentID: srcC3.ID, Location: "U3", Type: "SMD", BomStatus: "I"}).Error)
+
+	srcMod := MatrixModel{RevisionID: revSrc.ID, SortOrder: 0, ModelName: "A", Qty: 10}
+	assert.NoError(t, database.Create(&srcMod).Error)
+	assert.NoError(t, database.Create(&MatrixSelection{RevisionID: revSrc.ID, ModelID: srcMod.ID, ComponentID: srcC1.ID, MainMaterialID: matPureNI.ID, SelectedMaterialID: matPureNI.ID}).Error)
+	assert.NoError(t, database.Create(&MatrixSelection{RevisionID: revSrc.ID, ModelID: srcMod.ID, ComponentID: srcC2.ID, MainMaterialID: matZeroLoc.ID, SelectedMaterialID: matZeroLoc.ID}).Error)
+	assert.NoError(t, database.Create(&MatrixSelection{RevisionID: revSrc.ID, ModelID: srcMod.ID, ComponentID: srcC3.ID, MainMaterialID: matMixed.ID, SelectedMaterialID: matMixed.ID}).Error)
+
+	// 目標版本：
+	// - matPureNI 僅有 X 點位
+	// - matZeroLoc 為 0 點位主料
+	// - matMixed 同時有 I 與 X 點位
+	tgtC1 := RevisionComponent{RevisionID: revTgt.ID, MaterialID: matPureNI.ID, Role: "M"}
+	tgtC2 := RevisionComponent{RevisionID: revTgt.ID, MaterialID: matZeroLoc.ID, Role: "M"}
+	tgtC3 := RevisionComponent{RevisionID: revTgt.ID, MaterialID: matMixed.ID, Role: "M"}
+	assert.NoError(t, database.Create(&tgtC1).Error)
+	assert.NoError(t, database.Create(&tgtC2).Error)
+	assert.NoError(t, database.Create(&tgtC3).Error)
+	assert.NoError(t, database.Create(&PartLocation{ComponentID: tgtC1.ID, Location: "U1", Type: "", BomStatus: "X"}).Error)
+	assert.NoError(t, database.Create(&PartLocation{ComponentID: tgtC3.ID, Location: "U3", Type: "SMD", BomStatus: "I"}).Error)
+	assert.NoError(t, database.Create(&PartLocation{ComponentID: tgtC3.ID, Location: "U4", Type: "", BomStatus: "X"}).Error)
+
+	// 1. 測試 ImportMatrixSelections 自動繼承
+	importStats, err := ImportMatrixSelections(database, revSrc.ID, revTgt.ID, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, importStats.CopiedSelectionsCount, "應僅複製混和上件主料 MAT-MIXED")
+	assert.Equal(t, 2, importStats.IgnoredMainParts, "純 NI 與 0 點位主料應皆計入 IgnoredMainParts")
+
+	tgtSels, err := GetMatrixSelectionsByRevision(database, revTgt.ID)
+	assert.NoError(t, err)
+	assert.Len(t, tgtSels, 1)
+	assert.Equal(t, matMixed.ID, tgtSels[0].MainMaterialID)
+
+	// 2. 測試 CopyMatrixModelSelections 手動複製
+	tgtModels, err := GetMatrixModels(database, revTgt.ID)
+	assert.NoError(t, err)
+	assert.Len(t, tgtModels, 1)
+
+	copyStats, err := CopyMatrixModelSelections(database, CopyMatrixModelsParams{
+		SourceRevisionID: revSrc.ID,
+		TargetRevisionID: revTgt.ID,
+		Mappings:         []MatrixModelCopyMapping{{SourceModelID: srcMod.ID, TargetModelID: tgtModels[0].ID}},
+	}, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, copyStats.CopiedSelectionsCount)
+	assert.Equal(t, 2, copyStats.IgnoredMainParts)
+
+	tgtSelsAfterCopy, err := GetMatrixSelectionsByRevision(database, revTgt.ID)
+	assert.NoError(t, err)
+	assert.Len(t, tgtSelsAfterCopy, 1)
+	assert.Equal(t, matMixed.ID, tgtSelsAfterCopy[0].MainMaterialID)
+}
+
+// TestCleanupInvalidComponentsAndSelections 驗證 CleanupInvalidComponentsAndSelections
+// 能精確清理 0 點位孤兒主料（含附屬替代料）及指向純 NI / 0 點位 / 無效替代料的 MatrixSelection，
+// 並完整保留正常上件主料、純 NI 主料本身與合法勾選。
+func TestCleanupInvalidComponentsAndSelections(t *testing.T) {
+	database := setupTestDB(t)
+	_, err := CreateSeries(database, "Series Cleanup", "Test")
+	assert.NoError(t, err)
+	proj, err := GetOrCreateProject(database, 1, "PROJ-CLEAN", "Cleanup")
+	assert.NoError(t, err)
+	rev, err := CreateRevision(database, proj.ID, "PV", "0.4", "Rev")
+	assert.NoError(t, err)
+
+	mats := []Material{
+		{Supplier: "V", SupplierPN: "VALID-MAIN"},
+		{Supplier: "V", SupplierPN: "VALID-SEC"},
+		{Supplier: "V", SupplierPN: "ORPHAN-MAIN"},
+		{Supplier: "V", SupplierPN: "ORPHAN-SEC"},
+		{Supplier: "V", SupplierPN: "PURE-NI"},
+		{Supplier: "V", SupplierPN: "REMOVED-SEC"},
+	}
+	_, _, err = UpsertMaterials(database, mats, nil)
+	assert.NoError(t, err)
+	mValidMain, _ := GetMaterialBySupplierPN(database, "V", "VALID-MAIN")
+	mValidSec, _ := GetMaterialBySupplierPN(database, "V", "VALID-SEC")
+	mOrphanMain, _ := GetMaterialBySupplierPN(database, "V", "ORPHAN-MAIN")
+	mOrphanSec, _ := GetMaterialBySupplierPN(database, "V", "ORPHAN-SEC")
+	mPureNI, _ := GetMaterialBySupplierPN(database, "V", "PURE-NI")
+	mRemovedSec, _ := GetMaterialBySupplierPN(database, "V", "REMOVED-SEC")
+
+	// 建立主料與替代料
+	cValidMain := RevisionComponent{RevisionID: rev.ID, MaterialID: mValidMain.ID, Role: "M", Item: "1"}
+	cOrphanMain := RevisionComponent{RevisionID: rev.ID, MaterialID: mOrphanMain.ID, Role: "M", Item: "2"}
+	cPureNI := RevisionComponent{RevisionID: rev.ID, MaterialID: mPureNI.ID, Role: "M", Item: "3"}
+	assert.NoError(t, database.Create(&cValidMain).Error)
+	assert.NoError(t, database.Create(&cOrphanMain).Error)
+	assert.NoError(t, database.Create(&cPureNI).Error)
+
+	cValidSec := RevisionComponent{RevisionID: rev.ID, MaterialID: mValidSec.ID, Role: "S", ParentComponentID: cValidMain.ID}
+	cOrphanSec := RevisionComponent{RevisionID: rev.ID, MaterialID: mOrphanSec.ID, Role: "S", ParentComponentID: cOrphanMain.ID}
+	assert.NoError(t, database.Create(&cValidSec).Error)
+	assert.NoError(t, database.Create(&cOrphanSec).Error)
+
+	// 建立點位：ValidMain=I, PureNI=X, OrphanMain=無點位
+	assert.NoError(t, database.Create(&PartLocation{ComponentID: cValidMain.ID, Location: "R1", Type: "SMD", BomStatus: "I"}).Error)
+	assert.NoError(t, database.Create(&PartLocation{ComponentID: cPureNI.ID, Location: "U4", Type: "", BomStatus: "X"}).Error)
+
+	// 建立 Model 與 5 筆 Selection（2 筆合法、3 筆無效）
+	modA := MatrixModel{RevisionID: rev.ID, SortOrder: 0, ModelName: "A", Qty: 10}
+	modB := MatrixModel{RevisionID: rev.ID, SortOrder: 1, ModelName: "B", Qty: 10}
+	assert.NoError(t, database.Create(&modA).Error)
+	assert.NoError(t, database.Create(&modB).Error)
+
+	// 合法 1: ValidMain 選自己
+	assert.NoError(t, database.Create(&MatrixSelection{RevisionID: rev.ID, ModelID: modA.ID, ComponentID: cValidMain.ID, MainMaterialID: mValidMain.ID, SelectedMaterialID: mValidMain.ID}).Error)
+	// 合法 2: ValidMain 選直屬替代料 ValidSec
+	assert.NoError(t, database.Create(&MatrixSelection{RevisionID: rev.ID, ModelID: modB.ID, ComponentID: cValidMain.ID, MainMaterialID: mValidMain.ID, SelectedMaterialID: mValidSec.ID}).Error)
+	// 無效 1: 指向 0 點位孤兒主料
+	assert.NoError(t, database.Create(&MatrixSelection{RevisionID: rev.ID, ModelID: modA.ID, ComponentID: cOrphanMain.ID, MainMaterialID: mOrphanMain.ID, SelectedMaterialID: mOrphanMain.ID}).Error)
+	// 無效 2: 指向純 NI 主料
+	assert.NoError(t, database.Create(&MatrixSelection{RevisionID: rev.ID, ModelID: modA.ID, ComponentID: cPureNI.ID, MainMaterialID: mPureNI.ID, SelectedMaterialID: mPureNI.ID}).Error)
+	// 無效 3: ValidMain 選中已不在的替代料 (寫在不同 Model 避免 unique 衝突)
+	modC := MatrixModel{RevisionID: rev.ID, SortOrder: 2, ModelName: "C", Qty: 10}
+	assert.NoError(t, database.Create(&modC).Error)
+	assert.NoError(t, database.Create(&MatrixSelection{RevisionID: rev.ID, ModelID: modC.ID, ComponentID: cValidMain.ID, MainMaterialID: mValidMain.ID, SelectedMaterialID: mRemovedSec.ID}).Error)
+
+	stats, err := CleanupInvalidComponentsAndSelections(database)
+	assert.NoError(t, err)
+	assert.Equal(t, int64(1), stats.RemovedOrphanMainCount)
+	assert.Equal(t, int64(1), stats.RemovedOrphanSecondCount)
+	assert.Equal(t, int64(3), stats.RemovedInvalidSelectionCount)
+
+	// 驗證剩餘 Component：僅剩 cValidMain, cValidSec, cPureNI（cPureNI 不得誤刪）
+	var remComps []RevisionComponent
+	assert.NoError(t, database.Where("revision_id = ?", rev.ID).Find(&remComps).Error)
+	assert.Len(t, remComps, 3)
+
+	// 驗證剩餘 Selection：僅剩合法 2 筆
+	var remSels []MatrixSelection
+	assert.NoError(t, database.Where("revision_id = ?", rev.ID).Find(&remSels).Error)
+	assert.Len(t, remSels, 2)
 }
 

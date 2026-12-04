@@ -1201,6 +1201,62 @@ func TestSparseModelCAndHiddenModelA_ViewBehavior(t *testing.T) {
 	}
 }
 
+// TestMergeRevisions_IgnoresZeroLocationComponentWithSelection 驗證 View 層防禦性保護：
+// 即使舊版資料庫殘留 0 點位主料且掛有 MatrixSelection，mergeRevisions 仍應直接忽略，
+// 絕不產出 Qty=0、BOMStatus='I' 的幽靈物料。
+func TestMergeRevisions_IgnoresZeroLocationComponentWithSelection(t *testing.T) {
+	database := setupTestDBForView(t)
+	svc := NewService(database)
+
+	mats := []db.Material{
+		{ID: 1, Supplier: "INTEL", SupplierPN: "VALID-U4"},
+		{ID: 2, Supplier: "INTEL", SupplierPN: "GHOST-ZERO-LOC"},
+	}
+	_ = database.Create(&mats).Error
+
+	rawData := map[int64]*rawRevisionData{
+		1: {
+			revision: db.BomRevision{ID: 1, Phase: "PV1", Version: "0.4", Mode: "NPI"},
+			project:  db.Project{ID: 1, Code: "TARIS"},
+			models: []db.MatrixModel{
+				{ID: 10, RevisionID: 1, SortOrder: 0, ModelName: "A", Qty: 10},
+			},
+			components: []db.RevisionComponent{
+				{ID: 101, RevisionID: 1, MaterialID: 1, Role: "M", Item: "1362"},
+				{ID: 102, RevisionID: 1, MaterialID: 2, Role: "M", Item: "1361"},
+			},
+			partLocations: []db.PartLocation{
+				{ID: 1, ComponentID: 101, Location: "U4", Type: "SMD", BomStatus: "I", CCL: true},
+				// ComponentID=102 刻意不建立任何 PartLocation
+			},
+			selections: []db.MatrixSelection{
+				{ID: 1, RevisionID: 1, ModelID: 10, ComponentID: 101, MainMaterialID: 1, SelectedMaterialID: 1},
+				{ID: 2, RevisionID: 1, ModelID: 10, ComponentID: 102, MainMaterialID: 2, SelectedMaterialID: 2},
+			},
+		},
+	}
+
+	groups := svc.mergeRevisions(rawData, ViewQuery{RevisionIDs: []int64{1}, ViewType: ViewAll})
+	_ = svc.hydratePartGroups(groups)
+
+	if len(groups) != 1 {
+		t.Fatalf("期望僅輸出 1 筆有效物料，實際得到 %d 筆: %+v", len(groups), groups)
+	}
+	if groups[0].MainSupplierPN != "VALID-U4" || groups[0].Qty != 1 {
+		t.Errorf("輸出群組異常: %+v", groups[0])
+	}
+
+	filter := NewFilter()
+	for _, vt := range []string{ViewAll, ViewSMD, ViewCCL, ViewNI} {
+		filtered := filter.Apply(groups, ViewQuery{RevisionIDs: []int64{1}, ViewType: vt}, "NPI")
+		for _, p := range filtered {
+			if p.MainSupplierPN == "GHOST-ZERO-LOC" || p.Qty == 0 {
+				t.Errorf("視圖 %s 不應出現 0 點位幽靈物料: %+v", vt, p)
+			}
+		}
+	}
+}
+
 
 
 

@@ -219,6 +219,7 @@ func TestImport_Matrix_CleanAndOverwriteOldData(t *testing.T) {
 	gdb.Create(&mat1)
 	comp1 := db.RevisionComponent{RevisionID: revision.ID, MaterialID: mat1.ID, Role: "M", Item: "1"}
 	gdb.Create(&comp1)
+	gdb.Create(&db.PartLocation{ComponentID: comp1.ID, Location: "R1", Type: "SMD", BomStatus: "I"})
 
 	// 物料 2 (替代料)
 	mat2 := db.Material{Supplier: "SUPP_B", SupplierPN: "PN_B", HHPN: "HH002"}
@@ -312,5 +313,73 @@ func TestImport_Matrix_CleanAndOverwriteOldData(t *testing.T) {
 	}
 	if sB, ok := selMap[mat2.ID]; !ok || sB.MainMaterialID != mat1.ID {
 		t.Errorf("mat2 selection mismatch: %+v", sB)
+	}
+}
+
+// TestImport_Matrix_SkipsPureNIAndZeroLocMain 驗證匯入 Matrix Excel 時，
+// 若某主料為純 NI ('X') 或 0 點位主料，即使 Excel 列上有 "V"，也不應寫入 MatrixSelection。
+func TestImport_Matrix_SkipsPureNIAndZeroLocMain(t *testing.T) {
+	gdb := setupMatrixTestDB(t)
+	series, err := db.GetSeriesInfo(gdb)
+	if err != nil {
+		t.Fatalf("failed to get series info: %v", err)
+	}
+	project := db.Project{SeriesID: series.ID, Code: "PROJ_NI_MAT"}
+	gdb.Create(&project)
+	revision := db.BomRevision{ProjectID: project.ID, Phase: "PV1", Version: "0.4", Mode: "NPI"}
+	gdb.Create(&revision)
+
+	matValid := db.Material{Supplier: "INTEL", SupplierPN: "PN-VALID"}
+	matNI := db.Material{Supplier: "INTEL", SupplierPN: "PN-NI"}
+	matZero := db.Material{Supplier: "INTEL", SupplierPN: "PN-ZERO"}
+	gdb.Create(&matValid)
+	gdb.Create(&matNI)
+	gdb.Create(&matZero)
+
+	compValid := db.RevisionComponent{RevisionID: revision.ID, MaterialID: matValid.ID, Role: "M", Item: "1"}
+	compNI := db.RevisionComponent{RevisionID: revision.ID, MaterialID: matNI.ID, Role: "M", Item: "2"}
+	compZero := db.RevisionComponent{RevisionID: revision.ID, MaterialID: matZero.ID, Role: "M", Item: "3"}
+	gdb.Create(&compValid)
+	gdb.Create(&compNI)
+	gdb.Create(&compZero)
+
+	gdb.Create(&db.PartLocation{ComponentID: compValid.ID, Location: "U4", Type: "SMD", BomStatus: "I"})
+	gdb.Create(&db.PartLocation{ComponentID: compNI.ID, Location: "U4", Type: "", BomStatus: "X"})
+
+	f := excelize.NewFile()
+	defer f.Close()
+	smdSheet := "SMD"
+	f.NewSheet(smdSheet)
+	f.SetCellValue(smdSheet, "B3", "Product Code: PROJ_NI_MAT")
+	f.SetCellValue(smdSheet, "H3", "BOM Version: 0.4")
+	f.SetCellValue(smdSheet, "J3", "Phase: PV1")
+	f.SetCellValue(smdSheet, "K4", "A")
+	f.SetCellValue(smdSheet, "K5", "10")
+
+	f.SetCellValue(smdSheet, "A6", "1")
+	f.SetCellValue(smdSheet, "E6", "INTEL")
+	f.SetCellValue(smdSheet, "F6", "PN-VALID")
+	f.SetCellValue(smdSheet, "K6", "V")
+
+	f.SetCellValue(smdSheet, "A7", "2")
+	f.SetCellValue(smdSheet, "E7", "INTEL")
+	f.SetCellValue(smdSheet, "F7", "PN-NI")
+	f.SetCellValue(smdSheet, "K7", "V")
+
+	f.SetCellValue(smdSheet, "A8", "3")
+	f.SetCellValue(smdSheet, "E8", "INTEL")
+	f.SetCellValue(smdSheet, "F8", "PN-ZERO")
+	f.SetCellValue(smdSheet, "K8", "V")
+
+	res := types.ImportResult{FileName: "matrix_ni_skip.xlsx", Format: types.FormatMatrix}
+	reader := NewMatrixReader(gdb, &res, nil)
+	if err := reader.Import(&ExcelizeWorkbook{f: f}); err != nil {
+		t.Fatalf("Matrix Import failed: %v", err)
+	}
+
+	var sels []db.MatrixSelection
+	gdb.Where("revision_id = ?", revision.ID).Find(&sels)
+	if len(sels) != 1 || sels[0].MainMaterialID != matValid.ID {
+		t.Errorf("預期僅建立 1 筆有效上件主料 PN-VALID 的勾選，實際得到: %+v", sels)
 	}
 }

@@ -484,8 +484,14 @@ func (r *BigMatrixReader) parsePartsAndSelections(f Workbook, sheetName string, 
 					return fmt.Errorf("載入 Material 失敗 (revisionID=%d): %w", config.RevisionID, err)
 				}
 
-				// mainCompMap 專門存放主料 (Role == "M")，避免同料號在其他群組充當替代料時覆蓋主料
-				mainCompMap := make(map[string]bigMatrixCompMatch, len(comps))
+				// 查詢具備有效上件點位 (bom_status != 'X') 的主料 ComponentID，避免對純 NI 或 0 點位主料建立 MatrixSelection
+				installedMainIDs, err := db.GetInstalledMainComponentIDSet(tx, config.RevisionID)
+				if err != nil {
+					return fmt.Errorf("查詢有效上件主料失敗 (revisionID=%d): %w", config.RevisionID, err)
+				}
+
+				// mainCompMap 專門存放主料 (Role == "M" 且具備有效上件點位)，避免同料號在其他群組充當替代料時覆蓋主料
+				mainCompMap := make(map[string]bigMatrixCompMatch, len(installedMainIDs))
 				// matMapByPN 存放所有料號 Supplier|SupplierPN -> MaterialID 的映射
 				matMapByPN := make(map[string]int64, len(comps))
 
@@ -493,7 +499,7 @@ func (r *BigMatrixReader) parsePartsAndSelections(f Workbook, sheetName string, 
 					if m, ok := matMap[c.MaterialID]; ok {
 						key := fmt.Sprintf("%s|%s", strings.TrimSpace(m.Supplier), strings.TrimSpace(m.SupplierPN))
 						matMapByPN[key] = c.MaterialID
-						if c.Role == "M" {
+						if c.Role == "M" && installedMainIDs[c.ID] {
 							mainCompMap[key] = bigMatrixCompMatch{
 								ComponentID: c.ID,
 								MaterialID:  c.MaterialID,

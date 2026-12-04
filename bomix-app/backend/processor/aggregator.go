@@ -116,6 +116,10 @@ func (a *Aggregator) Aggregate(components []db.RevisionComponent, materials []db
 		for loc := range locationSet {
 			locList = append(locList, loc)
 		}
+		// 防禦性過濾：沒有任何點位的主料不應輸出為 Qty=0 的有效聚合項目
+		if len(locList) == 0 {
+			continue
+		}
 		sort.Strings(locList)
 
 		supplier, supplierPN := a.parseGroupKey(key)

@@ -418,25 +418,10 @@ func (s *Service) mergeRevisions(rawData map[int64]*rawRevisionData, query ViewQ
 			allLocsByCompID[loc.ComponentID] = append(allLocsByCompID[loc.ComponentID], loc)
 		}
 
-		// 追蹤是否有未隱藏的有效 MatrixSelection
-		hasSelectionByCompID := make(map[int64]bool)
-		hasSelectionByMaterialID := make(map[int64]bool)
-		for _, sel := range data.selections {
-			if modelIDToHidden[sel.ModelID] {
-				continue
-			}
-			if sel.ComponentID != 0 {
-				hasSelectionByCompID[sel.ComponentID] = true
-			}
-			if sel.MainMaterialID != 0 {
-				hasSelectionByMaterialID[sel.MainMaterialID] = true
-			}
-		}
-
-		// 找出有效主料：具有打件位置（無論上件或不上件）或具有有效 Matrix Selection 的主料
+		// 找出有效主料：必須具備至少一筆 PartLocation（0 點位空殼主料不納入任何視圖或匯出）
 		validComps := make([]db.RevisionComponent, 0, len(mainComps))
 		for _, c := range mainComps {
-			if len(allLocsByCompID[c.ID]) > 0 || hasSelectionByCompID[c.ID] || hasSelectionByMaterialID[c.MaterialID] {
+			if len(allLocsByCompID[c.ID]) > 0 {
 				validComps = append(validComps, c)
 			}
 		}
@@ -500,11 +485,7 @@ func (s *Service) mergeRevisions(rawData map[int64]*rawRevisionData, query ViewQ
 			locs := allLocsByCompID[c.ID]
 
 			if len(locs) == 0 {
-				// 若物料完全沒有任何 location（僅有 selection），使用無 type 鍵歸類
-				baseKey := matGroupKey(c.MaterialID)
-				if _, exists := representativeComps[baseKey]; !exists {
-					representativeComps[baseKey] = c
-				}
+				// 防禦性保護：絕不將 0 點位空殼主料寫入群組（避免被誤判為 BOMStatus='I' 且 Qty=0）
 				continue
 			}
 

@@ -337,30 +337,37 @@ type matrixMaterialPair struct {
 //   - map[matrixMaterialPair]bool: 合法的 (MainMaterialID, SelectedMaterialID) 對照表
 //   - error: 若查詢 RevisionComponent 失敗則回傳錯誤
 func buildTargetAllowedSelections(tx *gorm.DB, targetRevisionID int64) (map[int64]int64, map[matrixMaterialPair]bool, error) {
+	// 先取得具備至少一筆有效上件點位 (bom_status != 'X') 的主料 Component ID 集合，
+	// 確保純 NI ('X') 或 0 點位主料不會成為可勾選或可繼承的目標。
+	installedMainIDs, err := GetInstalledMainComponentIDSet(tx, targetRevisionID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("查詢 target 有效上件主料失敗: %w", err)
+	}
+
 	var targetComponents []RevisionComponent
 	if err := tx.Where("revision_id = ?", targetRevisionID).Find(&targetComponents).Error; err != nil {
 		return nil, nil, fmt.Errorf("讀取 target RevisionComponent 清單失敗: %w", err)
 	}
 
-	// targetMainCompMap: MainMaterialID -> RevisionComponent.ID（主料 ComponentID）
-	targetMainCompMap := make(map[int64]int64, len(targetComponents))
+	// targetMainCompMap: MainMaterialID -> RevisionComponent.ID（僅限有效上件主料）
+	targetMainCompMap := make(map[int64]int64, len(installedMainIDs))
 	// targetCompByID: Component.ID -> RevisionComponent
 	targetCompByID := make(map[int64]RevisionComponent, len(targetComponents))
 
 	for _, tc := range targetComponents {
 		targetCompByID[tc.ID] = tc
-		if tc.Role == "M" {
+		if tc.Role == "M" && installedMainIDs[tc.ID] {
 			targetMainCompMap[tc.MaterialID] = tc.ID
 		}
 	}
 
 	// targetAllowedSelections: [MainMaterialID, SelectedMaterialID] -> true
-	// 僅允許：1) 主料自身 (M == Selected)；2) 屬於該主料的替代料 (Role="S" 且 ParentComponentID == targetMainCompID)
-	targetAllowedSelections := make(map[matrixMaterialPair]bool, len(targetComponents)*2)
+	// 僅允許：1) 有效上件主料自身 (M == Selected)；2) 屬於該有效上件主料的替代料 (Role="S" 且 ParentComponentID == targetMainCompID)
+	targetAllowedSelections := make(map[matrixMaterialPair]bool, len(installedMainIDs)*2)
 	for _, tc := range targetComponents {
-		if tc.Role == "M" {
+		if tc.Role == "M" && installedMainIDs[tc.ID] {
 			targetAllowedSelections[matrixMaterialPair{mainID: tc.MaterialID, selID: tc.MaterialID}] = true
-		} else if tc.Role == "S" && tc.ParentComponentID > 0 {
+		} else if tc.Role == "S" && tc.ParentComponentID > 0 && installedMainIDs[tc.ParentComponentID] {
 			if parentComp, ok := targetCompByID[tc.ParentComponentID]; ok {
 				targetAllowedSelections[matrixMaterialPair{mainID: parentComp.MaterialID, selID: tc.MaterialID}] = true
 			}

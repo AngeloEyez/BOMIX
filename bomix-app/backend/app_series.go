@@ -110,6 +110,22 @@ func (a *App) OpenSeries(path string) error {
 		a.logger.Warn(fmt.Sprintf("開啟系列時自動遷移 schema 警告: %v", err))
 	}
 
+	// 自動清理舊版資料庫可能遺留的 0 點位孤兒主料（含附屬替代料）與無效 MatrixSelection
+	if cleanupStats, cleanupErr := db.CleanupInvalidComponentsAndSelections(database); cleanupErr != nil {
+		a.logger.Warn(fmt.Sprintf("開啟系列時自動清理無效物料與勾選失敗: %v", cleanupErr))
+	} else if cleanupStats != nil && (cleanupStats.RemovedOrphanMainCount > 0 || cleanupStats.RemovedOrphanSecondCount > 0 || cleanupStats.RemovedInvalidSelectionCount > 0) {
+		a.logger.Info(fmt.Sprintf(
+			"已自動清理舊版遺留資料：0 點位孤兒主料 %d 筆、連帶替代料 %d 筆、無效 Matrix 勾選 %d 筆",
+			cleanupStats.RemovedOrphanMainCount,
+			cleanupStats.RemovedOrphanSecondCount,
+			cleanupStats.RemovedInvalidSelectionCount,
+		),
+			"removedOrphanMain", cleanupStats.RemovedOrphanMainCount,
+			"removedOrphanSecond", cleanupStats.RemovedOrphanSecondCount,
+			"removedInvalidSelection", cleanupStats.RemovedInvalidSelectionCount,
+		)
+	}
+
 	// Store the database connection
 	a.mu.Lock()
 	a.db = database

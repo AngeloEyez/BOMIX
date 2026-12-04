@@ -192,9 +192,15 @@ func (r *MatrixReader) Import(f Workbook) error {
 		Role        string
 	}
 
-	// mainCompBySupplierPN 專門存放主料 Component (Role == "M")
+	// 查詢具備有效上件點位 (bom_status != 'X') 的主料 ComponentID，避免對純 NI 或 0 點位主料建立 MatrixSelection
+	installedMainIDs, err := db.GetInstalledMainComponentIDSet(r.db, revision.ID)
+	if err != nil {
+		return fmt.Errorf("查詢有效上件主料失敗: %w", err)
+	}
+
+	// mainCompBySupplierPN 專門存放主料 Component (Role == "M" 且具備有效上件點位)
 	// 避免同一個物料在其他群組充當替代料 (Role == "S") 時覆蓋掉主料的 ComponentID 與 Role
-	mainCompBySupplierPN := make(map[string]compMatchInfo, len(components))
+	mainCompBySupplierPN := make(map[string]compMatchInfo, len(installedMainIDs))
 	// materialIDBySupplierPN 記錄物料 Supplier|SupplierPN 到 MaterialID 的映射
 	materialIDBySupplierPN := make(map[string]int64, len(components))
 
@@ -202,7 +208,7 @@ func (r *MatrixReader) Import(f Workbook) error {
 		if m, ok := matMap[c.MaterialID]; ok {
 			key := fmt.Sprintf("%s|%s", strings.TrimSpace(m.Supplier), strings.TrimSpace(m.SupplierPN))
 			materialIDBySupplierPN[key] = c.MaterialID
-			if c.Role == "M" {
+			if c.Role == "M" && installedMainIDs[c.ID] {
 				mainCompBySupplierPN[key] = compMatchInfo{
 					ComponentID: c.ID,
 					MaterialID:  c.MaterialID,

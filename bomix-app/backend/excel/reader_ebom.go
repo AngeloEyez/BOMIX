@@ -167,22 +167,31 @@ func (r *EBOMReader) Import(f Workbook) error {
 		)
 	}
 
+	// ─── 過濾沒有任何 PartLocation 的 0 點位空殼主料與其附屬替代料 ─────────────
+	filteredMainCompList, filteredSecondCompList, skippedZeroLocMainCount := filterNonEmptyLocationComponents(mainCompList, secondCompList)
+	if skippedZeroLocMainCount > 0 && r.logger != nil {
+		r.logger.Debug("[EBOM Phase1] 已過濾無任何點位的空殼主料",
+			"skippedMainCount", skippedZeroLocMainCount,
+			"keptMainCount", len(filteredMainCompList),
+		)
+	}
+
 	// ─── 儲存 Phase 1 資料至資料庫（Material Upsert + Component + Location）──────
-	savedLocations, err := r.saveComponents(materialsMap, mainCompList, secondCompList)
+	savedLocations, err := r.saveComponents(materialsMap, filteredMainCompList, filteredSecondCompList)
 	if err != nil {
 		return fmt.Errorf("failed to save components: %w", err)
 	}
 
 	if r.result != nil {
-		r.result.PartsCount = len(mainCompList)
-		r.result.SecondSources = len(secondCompList)
-		r.result.ComponentsCount = len(mainCompList) + len(secondCompList)
+		r.result.PartsCount = len(filteredMainCompList)
+		r.result.SecondSources = len(filteredSecondCompList)
+		r.result.ComponentsCount = len(filteredMainCompList) + len(filteredSecondCompList)
 	}
 
 	// ─── Phase 2：Location 狀態覆寫 + Mode 判斷 ───────────────────────────────
 	// 1. 建立 ComponentID -> (Supplier, SupplierPN) 映射
-	compMaterialMap := make(map[int64]struct{ Supplier, SupplierPN string }, len(mainCompList))
-	for _, mc := range mainCompList {
+	compMaterialMap := make(map[int64]struct{ Supplier, SupplierPN string }, len(filteredMainCompList))
+	for _, mc := range filteredMainCompList {
 		compMaterialMap[mc.ID] = struct{ Supplier, SupplierPN string }{
 			Supplier:   mc.Supplier,
 			SupplierPN: mc.SupplierPN,
@@ -502,7 +511,7 @@ type parsedComponentSecond struct {
 //  5. Location 去重：
 //     - SMD/PTH/BOTTOM (strictDedupe=true)：嚴格去重，若同表或跨表重複，記錄 r.logger.Error 並回傳 ErrDuplicateLocation 致命錯誤。
 //     - NI/MP (strictDedupe=false)：
-//       * NI：允許與主製程重複並建立 PartLocation 記錄 (BomStatus="X")，表內自身去重。
+//       * NI：允許與主製程及不同 NI 料號共用同一 Location並建立 PartLocation 記錄 (BomStatus="X")，僅依 (Supplier, SupplierPN, Location) 進行表內自身去重。
 //       * MP：若該料件已在 Phase 1 建立過此 location，跳過避免重複；若在 MP 中為不同料號（如試產紅板換量產黑板），允許建立記錄 (BomStatus="M")。
 func (r *EBOMReader) parsePhase1Sheet(
 	f Workbook,
@@ -527,7 +536,7 @@ func (r *EBOMReader) parsePhase1Sheet(
 
 	newLocCount := 0
 	var currentMainComp *parsedComponentMain
-	niSeenLocations := make(map[string]bool)
+	niSeenPartLocs := make(map[string]bool)
 	mpSeenLocations := make(map[string]bool)
 
 	for i := 5; i < len(rows); i++ {
@@ -587,7 +596,8 @@ func (r *EBOMReader) parsePhase1Sheet(
 				// 2. Location 去重檢測：
 				// SMD/PTH/BOTTOM 嚴格去重（若同表或跨表重複，log 錯誤並失敗）；
 				// NI/MP 遇到已建立的 location 處理：
-				//   - NI 工作表：允許與主製程 (SMD/PTH/BOTTOM) 重複並成立紀錄 (BomStatus="X")，表內自身去重
+				//   - NI 工作表：允許與主製程或不同 NI 料號共用同一 location 並成立紀錄 (BomStatus="X")，
+				//     僅以 (Supplier, SupplierPN, Location) 進行表內自身去重（避免如 "U4,U4" 重複建檔）。
 				//   - MP 工作表：
 				//     * 若該料號已在 Phase 1 建立過此 location（如原主料或 NI 料件），跳過避免重複建檔 (由 Phase 2 覆寫狀態)
 				//     * 若此 location 在 MP 中為不同料號（如試產板 PCB1 替換為量產板 PCB1），允許成立紀錄 (BomStatus="M")
@@ -608,10 +618,10 @@ func (r *EBOMReader) parsePhase1Sheet(
 
 					// ─── 針對 NI 工作表的特殊處理 ───
 					if strings.EqualFold(sheetName, "NI") {
-						if niSeenLocations[loc] {
-							continue // 若在同一個 NI sheet 內重複定義，則跳過，避免在 NI 中重複建檔
+						if niSeenPartLocs[partLocKey] {
+							continue // 若同料號同點位在 NI sheet 內重複定義（如 "U4,U4"），則跳過避免重複建檔
 						}
-						niSeenLocations[loc] = true
+						niSeenPartLocs[partLocKey] = true
 						phase1PartLocMap[partLocKey] = true
 
 						mainComp.Locations = append(mainComp.Locations, parsedComponentLocation{
@@ -656,7 +666,7 @@ func (r *EBOMReader) parsePhase1Sheet(
 				// 首次出現的 Location 正常記錄
 				phase1LocationSheetMap[loc] = sheetName
 				if strings.EqualFold(sheetName, "NI") {
-					niSeenLocations[loc] = true
+					niSeenPartLocs[partLocKey] = true
 				}
 				if strings.EqualFold(sheetName, "MP") {
 					mpSeenLocations[loc] = true
@@ -762,12 +772,47 @@ func (r *EBOMReader) parsePhase2Sheet(f Workbook, sheetName string, tracker *Pro
 
 // ─── 儲存函數 ────────────────────────────────────────────────────────────────
 
+// filterNonEmptyLocationComponents 過濾掉沒有任何 PartLocation 的 0 點位空殼主料及其附屬替代料。
+//
+// 參數：
+//   - mainCompList: 原始解析出的主料清單
+//   - secondCompList: 原始解析出的替代料清單
+//
+// 回傳：
+//   - []*parsedComponentMain: 僅包含至少有一筆 Location 的主料清單
+//   - []*parsedComponentSecond: 所屬主料至少有一筆 Location 的替代料清單
+//   - int: 被過濾掉的 0 點位主料數量
+func filterNonEmptyLocationComponents(
+	mainCompList []*parsedComponentMain,
+	secondCompList []*parsedComponentSecond,
+) ([]*parsedComponentMain, []*parsedComponentSecond, int) {
+	validMain := make([]*parsedComponentMain, 0, len(mainCompList))
+	skippedCount := 0
+	for _, mc := range mainCompList {
+		if mc == nil || len(mc.Locations) == 0 {
+			skippedCount++
+			continue
+		}
+		validMain = append(validMain, mc)
+	}
+
+	validSecond := make([]*parsedComponentSecond, 0, len(secondCompList))
+	for _, sc := range secondCompList {
+		if sc == nil || sc.MainComp == nil || len(sc.MainComp.Locations) == 0 {
+			continue
+		}
+		validSecond = append(validSecond, sc)
+	}
+
+	return validMain, validSecond, skippedCount
+}
+
 // saveComponents 將 Phase 1 解析到的 Material、RevisionComponent 與 PartLocation 寫入資料庫。
 //
 // 流程：
 //  1. 批次 Upsert 全域物料庫（空白值防護：hhpn/desc 保留舊值，remark 覆寫清空）
 //  2. 查詢 Material ID 映射
-//  3. 事務內：清除舊 Components 與 Locations、建立主料 Component、建立替代料 Component、建立 Locations
+//  3. 事務內：清除舊 Components 與 Locations、建立主料 Component（僅寫入具備至少 1 個 Location 者）、建立替代料 Component、建立 Locations
 func (r *EBOMReader) saveComponents(
 	materialsMap map[string]db.Material,
 	mainCompList []*parsedComponentMain,
@@ -776,6 +821,9 @@ func (r *EBOMReader) saveComponents(
 	if r.revisionID == 0 {
 		return nil, errors.New("revision ID not set")
 	}
+
+	// 防禦性過濾：確保任何 0 點位主料與其替代料不會寫入資料庫
+	mainCompList, secondCompList, _ = filterNonEmptyLocationComponents(mainCompList, secondCompList)
 
 	// Step 1: 批次 Upsert 全域物料
 	toUpsert := make([]db.Material, 0, len(materialsMap))
@@ -1030,16 +1078,11 @@ func (r *EBOMReader) createOrUpdateRevision(projectCode, phase, version, descrip
 
 // ─── MatrixSelection 清理 ───────────────────────────────────────────────────
 
-// cleanInvalidMatrixSelections 刪除當前 Revision 中，主料或選中物料已不再屬於本 Revision 的 MatrixSelection
+// cleanInvalidMatrixSelections 刪除當前 Revision 中，主料不存在有效上件點位（無點位或純 NI）
+// 或選中物料已不再屬於有效替代料組合的 MatrixSelection
 func (r *EBOMReader) cleanInvalidMatrixSelections() error {
-	return r.db.Exec(`
-		DELETE FROM matrix_selections 
-		WHERE revision_id = ? 
-		  AND (
-		    main_material_id NOT IN (SELECT material_id FROM revision_components WHERE revision_id = ? AND role = 'M')
-		    OR selected_material_id NOT IN (SELECT material_id FROM revision_components WHERE revision_id = ?)
-		  )
-	`, r.revisionID, r.revisionID, r.revisionID).Error
+	_, err := db.CleanInvalidMatrixSelectionsByRevision(r.db, r.revisionID)
+	return err
 }
 
 // ─── 自動匯入上一版 Matrix Selection ─────────────────────────────────────────

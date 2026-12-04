@@ -1097,6 +1097,10 @@ func TestCopyMatrixModelSelections_ValidationAndExecution(t *testing.T) {
 	testDB.Create(&srcComp2)
 	testDB.Create(&tgtComp1)
 	testDB.Create(&tgtComp2)
+	testDB.Create(&db.PartLocation{ComponentID: srcComp1.ID, Location: "R1", Type: "SMD", BomStatus: "I"})
+	testDB.Create(&db.PartLocation{ComponentID: srcComp2.ID, Location: "R2", Type: "SMD", BomStatus: "I"})
+	testDB.Create(&db.PartLocation{ComponentID: tgtComp1.ID, Location: "R1", Type: "SMD", BomStatus: "I"})
+	testDB.Create(&db.PartLocation{ComponentID: tgtComp2.ID, Location: "R2", Type: "SMD", BomStatus: "I"})
 
 	srcA := db.MatrixModel{RevisionID: revSrc.ID, SortOrder: 0, ModelName: "Src A", Qty: 88}
 	srcB := db.MatrixModel{RevisionID: revSrc.ID, SortOrder: 1, ModelName: "Src B", Qty: 12}

@@ -272,6 +272,14 @@ func TestImport_BigMatrix_Integration(t *testing.T) {
 	if err := database.Create(&comp).Error; err != nil {
 		t.Fatalf("Failed to create test component: %v", err)
 	}
+	if err := database.Create(&db.PartLocation{
+		ComponentID: comp.ID,
+		Location:    "C1",
+		Type:        "SMD",
+		BomStatus:   "I",
+	}).Error; err != nil {
+		t.Fatalf("Failed to create test location: %v", err)
+	}
 
 	// Create test Excel file
 	f := excelize.NewFile()
@@ -397,6 +405,12 @@ func TestImport_BigMatrix_ClearsOldSelections(t *testing.T) {
 		Role:       "M",
 	}
 	_ = database.Create(&newComp).Error
+	_ = database.Create(&db.PartLocation{
+		ComponentID: newComp.ID,
+		Location:    "R1",
+		Type:        "SMD",
+		BomStatus:   "I",
+	}).Error
 
 	// Create existing MatrixModel and Selections
 	modelA := db.MatrixModel{
@@ -504,6 +518,8 @@ func TestImport_BigMatrix_MultipleModelsQtyAndSelections(t *testing.T) {
 	comp2 := db.RevisionComponent{RevisionID: revision.ID, MaterialID: mat2.ID, Role: "M"}
 	_ = database.Create(&comp1).Error
 	_ = database.Create(&comp2).Error
+	_ = database.Create(&db.PartLocation{ComponentID: comp1.ID, Location: "R1", Type: "SMD", BomStatus: "I"}).Error
+	_ = database.Create(&db.PartLocation{ComponentID: comp2.ID, Location: "R2", Type: "SMD", BomStatus: "I"}).Error
 
 	// 建立 Excel 檔，其中 Row 2 (H2, I2, J2) 橫向皆被填寫為專案代碼 (模擬併欄/填滿狀況)
 	f := excelize.NewFile()
@@ -1103,6 +1119,76 @@ func TestBigMatrix_SparseModelC_ExportAndRoundtripImport(t *testing.T) {
 	}
 	if len(afterModels[1].Selections) != 1 || afterModels[1].Selections[0].SelectedMaterialID != matMain.ID {
 		t.Errorf("Model C 匯入後應更新勾選為主料 (ID=%d)，實際得到 %+v", matMain.ID, afterModels[1].Selections)
+	}
+}
+
+// TestImport_BigMatrix_SkipsPureNIAndZeroLocMain 驗證匯入 BigMatrix Excel 時，
+// 若某主料在目標 Revision 為純 NI ('X') 或 0 點位主料，即使該欄有 "V"，也不應寫入 MatrixSelection。
+func TestImport_BigMatrix_SkipsPureNIAndZeroLocMain(t *testing.T) {
+	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("Failed to connect database: %v", err)
+	}
+	if err := db.AutoMigrate(database); err != nil {
+		t.Fatalf("Failed to auto migrate: %v", err)
+	}
+
+	series := db.Series{Name: "Test Series"}
+	_ = database.Create(&series).Error
+	project := db.Project{SeriesID: series.ID, Code: "BM_NI_PROJ"}
+	_ = database.Create(&project).Error
+	revision := db.BomRevision{ProjectID: project.ID, Phase: "PV1", Version: "0.4"}
+	_ = database.Create(&revision).Error
+
+	matValid := db.Material{Supplier: "INTEL", SupplierPN: "BM-VALID"}
+	matNI := db.Material{Supplier: "INTEL", SupplierPN: "BM-PURE-NI"}
+	matZero := db.Material{Supplier: "INTEL", SupplierPN: "BM-ZERO-LOC"}
+	_ = database.Create(&matValid).Error
+	_ = database.Create(&matNI).Error
+	_ = database.Create(&matZero).Error
+
+	compValid := db.RevisionComponent{RevisionID: revision.ID, MaterialID: matValid.ID, Role: "M", Item: "1"}
+	compNI := db.RevisionComponent{RevisionID: revision.ID, MaterialID: matNI.ID, Role: "M", Item: "2"}
+	compZero := db.RevisionComponent{RevisionID: revision.ID, MaterialID: matZero.ID, Role: "M", Item: "3"}
+	_ = database.Create(&compValid).Error
+	_ = database.Create(&compNI).Error
+	_ = database.Create(&compZero).Error
+	_ = database.Create(&db.PartLocation{ComponentID: compValid.ID, Location: "U4", Type: "SMD", BomStatus: "I"}).Error
+	_ = database.Create(&db.PartLocation{ComponentID: compNI.ID, Location: "U4", Type: "", BomStatus: "X"}).Error
+
+	f := excelize.NewFile()
+	defer f.Close()
+	f.NewSheet("BigMatrix")
+	f.SetCellValue("BigMatrix", "B3", "BOMs: 1")
+	f.SetCellValue("BigMatrix", "H2", "BM_NI_PROJ")
+	f.SetCellValue("BigMatrix", "H3", "PV1-0.4")
+	f.SetCellValue("BigMatrix", "H4", "A")
+	f.SetCellValue("BigMatrix", "H5", "10")
+
+	f.SetCellValue("BigMatrix", "A6", "1")
+	f.SetCellValue("BigMatrix", "D6", "INTEL")
+	f.SetCellValue("BigMatrix", "E6", "BM-VALID")
+	f.SetCellValue("BigMatrix", "H6", "V")
+
+	f.SetCellValue("BigMatrix", "A7", "2")
+	f.SetCellValue("BigMatrix", "D7", "INTEL")
+	f.SetCellValue("BigMatrix", "E7", "BM-PURE-NI")
+	f.SetCellValue("BigMatrix", "H7", "V")
+
+	f.SetCellValue("BigMatrix", "A8", "3")
+	f.SetCellValue("BigMatrix", "D8", "INTEL")
+	f.SetCellValue("BigMatrix", "E8", "BM-ZERO-LOC")
+	f.SetCellValue("BigMatrix", "H8", "V")
+
+	reader := &BigMatrixReader{db: database}
+	if err := reader.Import(&ExcelizeWorkbook{f: f}); err != nil {
+		t.Fatalf("BigMatrix Import failed: %v", err)
+	}
+
+	var sels []db.MatrixSelection
+	_ = database.Where("revision_id = ?", revision.ID).Find(&sels).Error
+	if len(sels) != 1 || sels[0].MainMaterialID != matValid.ID {
+		t.Errorf("預期僅建立 1 筆有效上件主料 BM-VALID 的勾選，實際得到: %+v", sels)
 	}
 }
 

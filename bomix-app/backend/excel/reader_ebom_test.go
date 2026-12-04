@@ -246,6 +246,12 @@ func TestMergeAlgorithm(t *testing.T) {
 		Item:       "1",
 	}
 	_ = database.Create(&mainComp).Error
+	_ = database.Create(&db.PartLocation{
+		ComponentID: mainComp.ID,
+		Location:    "R1",
+		Type:        "SMD",
+		BomStatus:   "I",
+	}).Error
 
 	secComp2 := db.RevisionComponent{
 		RevisionID:        revision.ID,
@@ -450,6 +456,14 @@ func TestImportMatrixSelections(t *testing.T) {
 	}
 	if err := database.Create(&targetComp).Error; err != nil {
 		t.Fatalf("Failed to create target component: %v", err)
+	}
+	if err := database.Create(&db.PartLocation{
+		ComponentID: targetComp.ID,
+		Location:    "C1",
+		Type:        "SMD",
+		BomStatus:   "I",
+	}).Error; err != nil {
+		t.Fatalf("Failed to create target part location: %v", err)
 	}
 
 	// Create MatrixModels in target revision
@@ -1361,6 +1375,187 @@ func TestEBOM_MPDifferentPartSameLocation_STRATOS(t *testing.T) {
 
 	if statusCount["P"] != 1 || statusCount["M"] != 1 {
 		t.Errorf("預期 PCB1 包含 1 筆 'P' 與 1 筆 'M'，實際分佈為: %+v", statusCount)
+	}
+}
+
+// TestEBOM_NISameLocationMultiplePartsAndDedupe 測試：
+// 1. NI 工作表同一點位 (U4) 出現多筆不同料號時，各自都能建立獨立的 bom_status='X' PartLocation（不被第一筆覆蓋跳過）。
+// 2. 同一列 NI 物料重複寫同點位 (如 "U4,U4") 時，依 (Supplier, SupplierPN, Location) 去重僅建立 1 筆 PartLocation。
+// 3. 完全沒有 Location 的 0 點位主料（含其替代料）不會被寫入資料庫。
+func TestEBOM_NISameLocationMultiplePartsAndDedupe(t *testing.T) {
+	database := setupEBOMTestDB(t)
+	series, err := db.CreateSeries(database, "TEST_SERIES", "Test Series")
+	if err != nil {
+		t.Fatalf("CreateSeries failed: %v", err)
+	}
+	_, err = db.GetOrCreateProject(database, series.ID, "TARIS", "Test Project")
+	if err != nil {
+		t.Fatalf("GetOrCreateProject failed: %v", err)
+	}
+
+	f := excelize.NewFile()
+	wb := &ExcelizeWorkbook{f: f}
+	defer f.Close()
+
+	f.NewSheet("SMD")
+	f.SetCellValue("SMD", "B3", "Product Code: TARIS")
+	f.SetCellValue("SMD", "J3", "Phase: PV1")
+	f.SetCellValue("SMD", "H3", "BOM Version: 0.4")
+	f.SetCellValue("SMD", "A6", "1362")
+	f.SetCellValue("SMD", "F6", "INTEL")
+	f.SetCellValue("SMD", "G6", "FHQ970[VER.QADA]")
+	f.SetCellValue("SMD", "I6", "U4")
+	f.SetCellValue("SMD", "J6", "Y")
+
+	f.NewSheet("NI")
+	// NI 1: PCH-900-NVL-1.0 @ U4
+	f.SetCellValue("NI", "A6", "1356")
+	f.SetCellValue("NI", "F6", "INTEL")
+	f.SetCellValue("NI", "G6", "PCH-900-NVL-1.0")
+	f.SetCellValue("NI", "I6", "U4")
+	f.SetCellValue("NI", "J6", "Y")
+	// NI 2: FHNVPSSKUDTWSL[VER.A0,Q9LE] @ U4,U4 (同料同點位重複)
+	f.SetCellValue("NI", "A7", "1361")
+	f.SetCellValue("NI", "F7", "INTEL")
+	f.SetCellValue("NI", "G7", "FHNVPSSKUDTWSL[VER.A0,Q9LE]")
+	f.SetCellValue("NI", "I7", "U4,U4")
+	f.SetCellValue("NI", "J7", "Y")
+	// NI 3: FHW980[VER.QCN3] @ U4
+	f.SetCellValue("NI", "A8", "1364")
+	f.SetCellValue("NI", "F8", "INTEL")
+	f.SetCellValue("NI", "G8", "FHW980[VER.QCN3]")
+	f.SetCellValue("NI", "I8", "U4")
+	f.SetCellValue("NI", "J8", "Y")
+	// NI 4: 空點位主料 + 替代料（不得寫入 DB）
+	f.SetCellValue("NI", "A9", "9999")
+	f.SetCellValue("NI", "F9", "GHOST")
+	f.SetCellValue("NI", "G9", "GHOST-MAIN")
+	f.SetCellValue("NI", "I9", "")
+	f.SetCellValue("NI", "A10", "")
+	f.SetCellValue("NI", "F10", "GHOST")
+	f.SetCellValue("NI", "G10", "GHOST-SEC")
+
+	reader := &EBOMReader{
+		db:     database,
+		logger: logger.NewLogger(100),
+	}
+	if err := reader.Import(wb); err != nil {
+		t.Fatalf("匯入失敗: %v", err)
+	}
+
+	// 1. 驗證 U4 共建立 4 筆獨立 PartLocation：1 筆 SMD(I) + 3 筆 NI(X)
+	var u4Locs []db.PartLocation
+	if err := database.Where("location = ?", "U4").Find(&u4Locs).Error; err != nil {
+		t.Fatalf("查詢 U4 失敗: %v", err)
+	}
+	if len(u4Locs) != 4 {
+		t.Fatalf("預期 U4 共 4 筆 PartLocation（1 SMD + 3 NI），實際得到 %d 筆", len(u4Locs))
+	}
+
+	// 2. 驗證 FHNVPSSKUDTWSL[VER.A0,Q9LE] 恰好只有 1 筆 bom_status='X' 的 U4 紀錄
+	matTarget, err := db.GetMaterialBySupplierPN(database, "INTEL", "FHNVPSSKUDTWSL[VER.A0,Q9LE]")
+	if err != nil {
+		t.Fatalf("找不到 FHNVPSSKUDTWSL Material: %v", err)
+	}
+	var compTarget db.RevisionComponent
+	if err := database.Where("revision_id = ? AND material_id = ? AND role = ?", reader.revisionID, matTarget.ID, "M").First(&compTarget).Error; err != nil {
+		t.Fatalf("找不到 FHNVPSSKUDTWSL RevisionComponent: %v", err)
+	}
+	var targetLocs []db.PartLocation
+	if err := database.Where("component_id = ?", compTarget.ID).Find(&targetLocs).Error; err != nil {
+		t.Fatalf("查詢 FHNVPSSKUDTWSL PartLocation 失敗: %v", err)
+	}
+	if len(targetLocs) != 1 || targetLocs[0].Location != "U4" || targetLocs[0].BomStatus != "X" {
+		t.Errorf("預期 FHNVPSSKUDTWSL 有 1 筆 (U4, X)，實際: %+v", targetLocs)
+	}
+
+	// 3. 驗證 0 點位主料與其替代料未寫入 revision_components
+	var allComps []db.RevisionComponent
+	if err := database.Where("revision_id = ?", reader.revisionID).Find(&allComps).Error; err != nil {
+		t.Fatalf("查詢 RevisionComponents 失敗: %v", err)
+	}
+	if len(allComps) != 4 {
+		t.Errorf("預期僅寫入 4 筆具備點位的主料（1 SMD + 3 NI），實際寫入 %d 筆", len(allComps))
+	}
+}
+
+// TestEBOM_AutoImportSkipsPartChangedToNI 測試跨版本情境：
+// 前一版為 SMD 上件並已勾選 Model A/B/C，新版移至 NI (X) 且與其他 NI 共用點位；
+// 匯入新版並自動繼承 Matrix 後，不得繼承該純 NI 物料之勾選。
+func TestEBOM_AutoImportSkipsPartChangedToNI(t *testing.T) {
+	database := setupEBOMTestDB(t)
+	series, err := db.CreateSeries(database, "TEST_SERIES", "Test Series")
+	if err != nil {
+		t.Fatalf("CreateSeries failed: %v", err)
+	}
+	_, err = db.GetOrCreateProject(database, series.ID, "TARIS", "Test Project")
+	if err != nil {
+		t.Fatalf("GetOrCreateProject failed: %v", err)
+	}
+
+	// 1. 匯入舊版 PV1 0.3：PART-OLD 位於 SMD U4
+	fOld := excelize.NewFile()
+	fOld.NewSheet("SMD")
+	fOld.SetCellValue("SMD", "B3", "Product Code: TARIS")
+	fOld.SetCellValue("SMD", "J3", "Phase: PV1")
+	fOld.SetCellValue("SMD", "H3", "BOM Version: 0.3")
+	fOld.SetCellValue("SMD", "A6", "1")
+	fOld.SetCellValue("SMD", "F6", "INTEL")
+	fOld.SetCellValue("SMD", "G6", "PART-OLD")
+	fOld.SetCellValue("SMD", "I6", "U4")
+	fOld.SetCellValue("SMD", "J6", "Y")
+
+	readerOld := &EBOMReader{db: database, logger: logger.NewLogger(100)}
+	if err := readerOld.Import(&ExcelizeWorkbook{f: fOld}); err != nil {
+		fOld.Close()
+		t.Fatalf("匯入舊版失敗: %v", err)
+	}
+	fOld.Close()
+
+	// 在舊版建立 Model A 並勾選 PART-OLD
+	matOld, _ := db.GetMaterialBySupplierPN(database, "INTEL", "PART-OLD")
+	if err := db.UpsertMatrixModelSelection(database, readerOld.revisionID, 0, matOld.ID, matOld.ID); err != nil {
+		t.Fatalf("建立舊版勾選失敗: %v", err)
+	}
+
+	// 2. 匯入新版 PV1 0.4：SMD 改用 PART-NEW @ U4，NI 同時列出 PART-NI-1 與 PART-OLD @ U4
+	fNew := excelize.NewFile()
+	fNew.NewSheet("SMD")
+	fNew.SetCellValue("SMD", "B3", "Product Code: TARIS")
+	fNew.SetCellValue("SMD", "J3", "Phase: PV1")
+	fNew.SetCellValue("SMD", "H3", "BOM Version: 0.4")
+	fNew.SetCellValue("SMD", "A6", "1")
+	fNew.SetCellValue("SMD", "F6", "INTEL")
+	fNew.SetCellValue("SMD", "G6", "PART-NEW")
+	fNew.SetCellValue("SMD", "I6", "U4")
+	fNew.SetCellValue("SMD", "J6", "Y")
+
+	fNew.NewSheet("NI")
+	fNew.SetCellValue("NI", "A6", "2")
+	fNew.SetCellValue("NI", "F6", "INTEL")
+	fNew.SetCellValue("NI", "G6", "PART-NI-1")
+	fNew.SetCellValue("NI", "I6", "U4")
+	fNew.SetCellValue("NI", "J6", "Y")
+	fNew.SetCellValue("NI", "A7", "3")
+	fNew.SetCellValue("NI", "F7", "INTEL")
+	fNew.SetCellValue("NI", "G7", "PART-OLD")
+	fNew.SetCellValue("NI", "I7", "U4,U4")
+	fNew.SetCellValue("NI", "J7", "Y")
+
+	readerNew := &EBOMReader{db: database, logger: logger.NewLogger(100)}
+	if err := readerNew.Import(&ExcelizeWorkbook{f: fNew}); err != nil {
+		fNew.Close()
+		t.Fatalf("匯入新版失敗: %v", err)
+	}
+	fNew.Close()
+
+	// 驗證新版不應有任何 MatrixSelection 指向 PART-OLD
+	sels, err := db.GetMatrixSelectionsByRevision(database, readerNew.revisionID)
+	if err != nil {
+		t.Fatalf("查詢新版 MatrixSelection 失敗: %v", err)
+	}
+	if len(sels) != 0 {
+		t.Errorf("新版 PART-OLD 已改為純 NI，預期繼承勾選數為 0，實際得到 %d: %+v", len(sels), sels)
 	}
 }
 
